@@ -62,7 +62,7 @@ func (bp *baseProvider) Version() uint32 {
 }
 
 func (bp *baseProvider) Initial() error {
-	if bp.healthCheck.auto() {
+	if bp.healthCheck.checkInterval() != 0 {
 		go bp.healthCheck.process()
 	}
 	return nil
@@ -100,13 +100,17 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
 }
 
+func (bp *baseProvider) RegisterHealthCheckTaskWithOptions(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint, testType C.URLTestType) {
+	bp.healthCheck.registerHealthCheckTaskWithOptions(url, expectedStatus, filter, interval, testType)
+}
+
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.mutex.Lock()
 	defer bp.mutex.Unlock()
 	bp.proxies = proxies
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
-	if bp.healthCheck.auto() {
+	if bp.healthCheck.checkInterval() != 0 {
 		go bp.healthCheck.check()
 	}
 }

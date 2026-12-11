@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
@@ -15,12 +17,18 @@ import (
 
 type FallbackOption struct{}
 
+// ErrSelectionSuperseded means a later manual selection replaced a pending retest.
+var ErrSelectionSuperseded = errors.New("selection superseded")
+
 type Fallback struct {
 	*GroupBase
 	disableUDP     bool
 	testUrl        string
-	selected       string
+	selected       atomic.TypedValue[string]
 	expectedStatus string
+
+	selectionMu      sync.Mutex
+	selectionVersion uint64
 }
 
 func (f *Fallback) Now() string {
@@ -88,8 +96,9 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
 		"now":            f.Now(),
 		"all":            all,
 		"testUrl":        f.testUrl,
+		"testType":       f.testType.String(),
 		"expectedStatus": f.expectedStatus,
-		"fixed":          f.selected,
+		"fixed":          f.selected.Load(),
 		"hidden":         f.Hidden(),
 		"icon":           f.Icon(),
 		"emptyFallback":  f.EmptyFallback().Name(),
@@ -104,19 +113,22 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 
 func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 	proxies := f.GetProxies(touch)
-	for _, proxy := range proxies {
-		if len(f.selected) == 0 {
-			if proxy.AliveForTestUrl(f.testUrl) {
+	target := C.URLTestTarget{URL: f.testUrl, Type: f.testType}
+	if selected := f.selected.Load(); selected != "" {
+		for _, proxy := range proxies {
+			if proxy.Name() != selected {
+				continue
+			}
+			if target.Alive(proxy) {
 				return proxy
 			}
-		} else {
-			if proxy.Name() == f.selected {
-				if proxy.AliveForTestUrl(f.testUrl) {
-					return proxy
-				} else {
-					f.selected = ""
-				}
-			}
+			f.selected.CompareAndSwap(selected, "")
+			break
+		}
+	}
+	for _, proxy := range proxies {
+		if target.Alive(proxy) {
+			return proxy
 		}
 	}
 
@@ -136,19 +148,33 @@ func (f *Fallback) Set(name string) error {
 		return errors.New("proxy not exist")
 	}
 
-	f.selected = name
-	if !p.AliveForTestUrl(f.testUrl) {
+	f.selectionMu.Lock()
+	f.selectionVersion++
+	version := f.selectionVersion
+	f.selectionMu.Unlock()
+
+	target := C.URLTestTarget{URL: f.testUrl, Type: f.testType}
+	if !target.Alive(p) || (target.Type != C.URLTestTypeDefault && target.Delay(p) == 0xffff) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
 		defer cancel()
 		expectedStatus, _ := utils.NewUnsignedRanges[uint16](f.expectedStatus)
-		_, _ = p.URLTest(ctx, f.testUrl, expectedStatus)
+		_, _ = f.urlTestProxy(ctx, p, f.testUrl, expectedStatus)
 	}
 
+	f.selectionMu.Lock()
+	defer f.selectionMu.Unlock()
+	if f.selectionVersion != version {
+		return ErrSelectionSuperseded
+	}
+	f.selected.Store(name)
 	return nil
 }
 
 func (f *Fallback) ForceSet(name string) {
-	f.selected = name
+	f.selectionMu.Lock()
+	defer f.selectionMu.Unlock()
+	f.selectionVersion++
+	f.selected.Store(name)
 }
 
 func (f *Fallback) Providers() []P.ProxyProvider {
@@ -173,6 +199,7 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
 			MaxFailedTimes: option.MaxFailedTimes,
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
+			TestType:       option.urlTestType(),
 		}),
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,

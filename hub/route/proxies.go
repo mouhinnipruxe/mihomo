@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -90,6 +91,11 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := selector.Set(req.Name); err != nil {
+		if errors.Is(err, outboundgroup.ErrSelectionSuperseded) {
+			// The newer request owns persistence and the switch notification.
+			render.NoContent(w, r)
+			return
+		}
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, newError(fmt.Sprintf("Selector update error: %s", err.Error())))
 		return

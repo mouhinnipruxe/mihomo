@@ -164,7 +164,7 @@ func (lb *LoadBalance) IsL3Protocol(metadata *C.Metadata) bool {
 	return lb.Unwrap(metadata, false).IsL3Protocol(metadata)
 }
 
-func strategyRoundRobin(url string) strategyFn {
+func strategyRoundRobin(target C.URLTestTarget) strategyFn {
 	idx := 0
 	idxMutex := sync.Mutex{}
 	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
@@ -183,7 +183,7 @@ func strategyRoundRobin(url string) strategyFn {
 		for ; i < length; i++ {
 			id := (idx + i) % length
 			proxy := proxies[id]
-			if proxy.AliveForTestUrl(url) {
+			if target.Alive(proxy) {
 				i++
 				return proxy
 			}
@@ -193,60 +193,64 @@ func strategyRoundRobin(url string) strategyFn {
 	}
 }
 
-func strategyConsistentHashing(url string, keyOf keyFn) strategyFn {
-	maxRetry := 5
+// Try hashed candidates first, then check every member before falling back.
+func healthyHashIndex(proxies []C.Proxy, target C.URLTestTarget, key uint64) (int, bool) {
+	for i := 0; i < 5; i++ {
+		idx := int(jumpHash(key+uint64(i), int32(len(proxies))))
+		if target.Alive(proxies[idx]) {
+			return idx, true
+		}
+	}
+	for i, p := range proxies {
+		if target.Alive(p) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func strategyConsistentHashing(target C.URLTestTarget, keyOf keyFn) strategyFn {
 	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
-		key := utils.MapHash(keyOf(metadata))
-		buckets := int32(len(proxies))
-		for i := 0; i < maxRetry; i, key = i+1, key+1 {
-			idx := jumpHash(key, buckets)
-			proxy := proxies[idx]
-			if proxy.AliveForTestUrl(url) {
-				return proxy
-			}
-		}
-
-		// when availability is poor, traverse the entire list to get the available nodes
-		for _, proxy := range proxies {
-			if proxy.AliveForTestUrl(url) {
-				return proxy
-			}
-		}
-
-		return proxies[0]
+		idx, _ := healthyHashIndex(proxies, target, utils.MapHash(keyOf(metadata)))
+		return proxies[idx]
 	}
 }
 
-func strategyStickySessions(url string, keyOf keyFn) strategyFn {
-	ttl := time.Minute * 10
-	maxRetry := 5
-	lruCache := lru.New[uint64, int](
-		lru.WithAge[uint64, int](int64(ttl.Seconds())),
-		lru.WithSize[uint64, int](1000))
+func strategyStickySessions(target C.URLTestTarget, keyOf keyFn) strategyFn {
+	type member struct {
+		index int
+		proxy proxyMember
+	}
+	cache := lru.New[uint64, member](
+		lru.WithAge[uint64, member](int64((10 * time.Minute).Seconds())),
+		lru.WithSize[uint64, member](1000))
 	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
 		key := utils.MapHash(keyOf(metadata))
-		length := len(proxies)
-		idx, has := lruCache.Get(key)
-		if !has || idx >= length {
-			idx = int(jumpHash(key+uint64(time.Now().UnixNano()), int32(length)))
-		}
-
-		nowIdx := idx
-		for i := 1; i < maxRetry; i++ {
-			proxy := proxies[nowIdx]
-			if proxy.AliveForTestUrl(url) {
-				if !has || nowIdx != idx {
-					lruCache.Set(key, nowIdx)
-				}
-
-				return proxy
-			} else {
-				nowIdx = int(jumpHash(key+uint64(time.Now().UnixNano()), int32(length)))
+		if pinned, ok := cache.Get(key); ok && pinned.index < len(proxies) {
+			if p := proxies[pinned.index]; memberOf(p) == pinned.proxy && target.Alive(p) {
+				return p
 			}
 		}
 
-		lruCache.Set(key, 0)
-		return proxies[0]
+		// Recheck under the cache lock: another request may already have bound this session.
+		pinned, ok := cache.Compute(key, func(old member, loaded bool) (member, bool) {
+			if loaded {
+				for i, p := range proxies {
+					if memberOf(p) == old.proxy && target.Alive(p) {
+						return member{index: i, proxy: old.proxy}, false
+					}
+				}
+			}
+			idx, alive := healthyHashIndex(proxies, target, key+uint64(time.Now().UnixNano()))
+			if !alive {
+				return member{}, true
+			}
+			return member{index: idx, proxy: memberOf(proxies[idx])}, false
+		})
+		if !ok {
+			return proxies[0]
+		}
+		return proxies[pinned.index]
 	}
 }
 
@@ -266,6 +270,7 @@ func (lb *LoadBalance) MarshalJSON() ([]byte, error) {
 		"type":           lb.Type().String(),
 		"all":            all,
 		"testUrl":        lb.testUrl,
+		"testType":       lb.testType.String(),
 		"expectedStatus": lb.expectedStatus,
 		"hidden":         lb.Hidden(),
 		"icon":           lb.Icon(),
@@ -291,18 +296,19 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 	if err != nil {
 		return nil, err
 	}
+	target := C.URLTestTarget{URL: option.URL, Type: option.urlTestType()}
 	switch loadBalanceOption.Strategy {
 	case "", "consistent-hashing":
-		strategyFn = strategyConsistentHashing(option.URL, withKey(getKey))
+		strategyFn = strategyConsistentHashing(target, withKey(getKey))
 	case "round-robin":
 		// Rejected rather than ignored: round-robin hashes nothing, so a
 		// hash-key here means the config expects stickiness it will not get.
 		if loadBalanceOption.HashKey != "" {
 			return nil, fmt.Errorf("%w: round-robin does not hash", errHashKey)
 		}
-		strategyFn = strategyRoundRobin(option.URL)
+		strategyFn = strategyRoundRobin(target)
 	case "sticky-sessions":
-		strategyFn = strategyStickySessions(option.URL, withKey(getKeyWithSrcAndDst))
+		strategyFn = strategyStickySessions(target, withKey(getKeyWithSrcAndDst))
 	default:
 		return nil, fmt.Errorf("%w: %s", errStrategy, loadBalanceOption.Strategy)
 	}
@@ -319,6 +325,7 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 			MaxFailedTimes: option.MaxFailedTimes,
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
+			TestType:       option.urlTestType(),
 		}),
 		strategyFn:     strategyFn,
 		disableUDP:     option.DisableUDP,

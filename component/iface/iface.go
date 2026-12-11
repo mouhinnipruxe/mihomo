@@ -45,11 +45,16 @@ func getCache() (*ifaceCache, error) {
 			ifMapByName: make(map[string]*Interface),
 			ifMapByAddr: make(map[netip.Addr]*Interface),
 		}
+		// Fall back to per-interface reads on unsupported systems or an interrupted snapshot.
+		addressTable, _ := interfaceAddressTable()
 
 		for _, iface := range ifaces {
-			addrs, err := anet.InterfaceAddrsByInterface(&iface)
-			if err != nil {
-				continue
+			addrs := addressTable[iface.Index]
+			if addressTable == nil {
+				addrs, err = anet.InterfaceAddrsByInterface(&iface)
+				if err != nil {
+					continue
+				}
 			}
 
 			ipNets := make([]netip.Prefix, 0, len(addrs))

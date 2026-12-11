@@ -35,3 +35,12 @@ type SelectAble interface {
 var _ SelectAble = (*Fallback)(nil)
 var _ SelectAble = (*URLTest)(nil)
 var _ SelectAble = (*Selector)(nil)
+
+type proxyMember struct {
+	name     string
+	provider string
+}
+
+func memberOf(proxy C.Proxy) proxyMember {
+	return proxyMember{name: proxy.Name(), provider: proxy.ProxyInfo().ProviderName}
+}

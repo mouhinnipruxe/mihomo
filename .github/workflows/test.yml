@@ -37,21 +37,34 @@ jobs:
     defaults:
       run:
         shell: bash
+        working-directory: mihomo
     env:
       CGO_ENABLED: 0
       GOTOOLCHAIN: local
+      GOWORK: ${{ github.workspace }}/mihomo/go.local.work
       # Fix mingw trying to be smart and converting paths https://github.com/moby/moby/issues/24029#issuecomment-250412919
       MSYS_NO_PATHCONV: true
       # Skip mihomo inbound interop test
       SKIP_INTEROP_TEST: 1
     steps:
       - uses: actions/checkout@v6
+        with:
+          path: mihomo
+
+      - uses: actions/checkout@v6
+        with:
+          repository: mouhinnipruxe/sing-tun
+          ref: meta
+          path: sing-tun
 
       - name: Set up Go
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
           go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
           go-version: ${{ matrix.go-version }}
+          cache-dependency-path: |
+            mihomo/go.sum
+            sing-tun/go.sum
 
       - name: Verify Go installation
         run: go version

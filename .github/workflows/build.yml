@@ -26,6 +26,11 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mihomo
+    env:
+      GOWORK: ${{ github.workspace }}/mihomo/go.local.work
     strategy:
       matrix:
         jobs:
@@ -158,6 +163,14 @@ jobs:
 
     steps:
     - uses: actions/checkout@v6
+      with:
+        path: mihomo
+
+    - uses: actions/checkout@v6
+      with:
+        repository: mouhinnipruxe/sing-tun
+        ref: meta
+        path: sing-tun
 
     - name: Set up Go
       if: ${{ matrix.jobs.goversion == '' }}
@@ -165,6 +178,7 @@ jobs:
       with:
         go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
         go-version: '1.26'
+        cache-dependency-path: '*/go.sum'
 
     - name: Set up Go
       if: ${{ matrix.jobs.goversion != '' && matrix.jobs.goversion != 'custom' }}
@@ -172,6 +186,7 @@ jobs:
       with:
         go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
         go-version: ${{ matrix.jobs.goversion }}
+        cache-dependency-path: '*/go.sum'
 
     - name: Set up Go1.26 loongarch abi1
       if: ${{ matrix.jobs.goarch == 'loong64' && matrix.jobs.abi == '1' }}
@@ -179,6 +194,7 @@ jobs:
       with:
         go-download-base-url: 'https://github.com/MetaCubeX/loongarch64-golang/releases/download/1.26.0'
         go-version: 1.26.0
+        cache-dependency-path: '*/go.sum'
 
     - name: Verify Go installation
       run: go version
@@ -298,14 +314,14 @@ jobs:
         mkdir -p $GITHUB_WORKSPACE/toolchain/go
         cp -r $(go env GOROOT)/* $GITHUB_WORKSPACE/toolchain/go/
         cd $GITHUB_WORKSPACE/toolchain/
-        tar -czf $GITHUB_WORKSPACE/toolchain.tar.gz .
+        tar -czf "$GITHUB_WORKSPACE/mihomo/toolchain.tar.gz" .
         rm -rf $GITHUB_WORKSPACE/toolchain
 
     - name: Pack GoMod Vendor
       if: ${{ matrix.jobs.goversion == '' && matrix.jobs.tarball == 'tarball' }}
       run: |
-        go mod vendor
-        tar -czf $GITHUB_WORKSPACE/vendor.tar.gz vendor
+        go work vendor
+        tar -czf vendor.tar.gz vendor
 
     - name: Save version
       run: |
@@ -317,15 +333,15 @@ jobs:
       with:
         name: "${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}"
         path: |
-          mihomo*.gz
-          mihomo*.deb
-          mihomo*.rpm
-          mihomo*.pkg.tar.zst
-          mihomo*.zip
-          toolchain.tar.gz
-          vendor.tar.gz
-          version.txt
-          checksums.txt
+          mihomo/mihomo*.gz
+          mihomo/mihomo*.deb
+          mihomo/mihomo*.rpm
+          mihomo/mihomo*.pkg.tar.zst
+          mihomo/mihomo*.zip
+          mihomo/toolchain.tar.gz
+          mihomo/vendor.tar.gz
+          mihomo/version.txt
+          mihomo/checksums.txt
 
   Upload-Prerelease:
     permissions: write-all

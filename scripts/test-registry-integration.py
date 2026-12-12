@@ -139,16 +139,22 @@ def main():
                 'proxies': [{'name': 'healthy', 'type': 'direct'}], 'proxy-groups': groups, 'rules': ['MATCH,REJECT']}))
             with (output / 'mihomo.log').open('w') as log:
                 process = subprocess.Popen([str(binary), '-d', directory], stdout=log, stderr=log)
+                # The controller can accept requests before the proxy groups are installed.
+                expected = {group['name'] for group in groups}
+                deadline = time.monotonic() + 12
+                while True:
+                    try:
+                        available = api(sock, '/group')['proxies'] or []
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        available = []
+                    missing = expected.difference(group['name'] for group in available)
+                    if not missing:
+                        break
+                    assert process.poll() is None and time.monotonic() < deadline, ('missing groups', sorted(missing))
+                    time.sleep(.04)
                 for row in fixtures:
                     endpoint = '/group/' + row['tag'] + '/delay?' + urllib.parse.urlencode({'url': row['url'], 'timeout': 5000})
-                    deadline = time.monotonic() + 12
-                    while True:
-                        try:
-                            values = api(sock, endpoint)
-                            break
-                        except OSError:
-                            assert process.poll() is None and time.monotonic() < deadline
-                            time.sleep(.04)
+                    values = api(sock, endpoint)
                     assert values.get('healthy', 0) > 0, (row['tag'], values)
                     node = api(sock, '/proxies/healthy')['extra'][row['url']]
                     assert node['alive'] and node['history'][-1]['delay'] > 0, node

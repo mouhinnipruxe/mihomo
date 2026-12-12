@@ -33,10 +33,7 @@ import (
 var (
 	uiPath = ""
 
-	httpServer *http.Server
-	tlsServer  *http.Server
-	unixServer *http.Server
-	pipeServer *http.Server
+	closeServers []func()
 
 	embedMode = false
 )
@@ -89,13 +86,35 @@ func (c Cors) Apply(r chi.Router) {
 	}).Handler)
 }
 
-func ReCreateServer(cfg *Config) {
-	go start(cfg)
-	go startTLS(cfg)
-	go startUnix(cfg)
-	if inbound.SupportNamedPipe {
-		go startPipe(cfg)
+// CloseServer releases the old addresses before other listeners can reuse them.
+func CloseServer() {
+	for _, stop := range closeServers {
+		stop()
 	}
+	closeServers = nil
+}
+
+func ReCreateServer(cfg *Config) {
+	CloseServer()
+	start(cfg)
+	startTLS(cfg)
+	startUnix(cfg)
+	if inbound.SupportNamedPipe {
+		startPipe(cfg)
+	}
+}
+
+func serveController(name string, l net.Listener, server *http.Server) {
+	closeServers = append(closeServers, func() {
+		_ = server.Close()
+		// Serve may not have registered the listener yet.
+		_ = l.Close()
+	})
+	go func() {
+		if err := server.Serve(l); err != nil && err != http.ErrServerClosed {
+			log.Errorln("External controller %s serve error: %s", name, err)
+		}
+	}()
 }
 
 func SetUIPath(path string) {
@@ -160,12 +179,6 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 }
 
 func start(cfg *Config) {
-	// first stop existing server
-	if httpServer != nil {
-		_ = httpServer.Close()
-		httpServer = nil
-	}
-
 	// handle addr
 	if len(cfg.Addr) > 0 {
 		lc := inbound.NewListenConfig()
@@ -180,20 +193,11 @@ func start(cfg *Config) {
 		server := &http.Server{
 			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
 		}
-		httpServer = server
-		if err = server.Serve(l); err != nil {
-			log.Errorln("External controller serve error: %s", err)
-		}
+		serveController("http", l, server)
 	}
 }
 
 func startTLS(cfg *Config) {
-	// first stop existing server
-	if tlsServer != nil {
-		_ = tlsServer.Close()
-		tlsServer = nil
-	}
-
 	// handle tlsAddr
 	if len(cfg.TLSAddr) > 0 {
 		certLoader, err := ca.NewTLSKeyPairLoader(cfg.Certificate, cfg.PrivateKey)
@@ -225,6 +229,7 @@ func startTLS(cfg *Config) {
 		if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {
 			pool, err := ca.LoadCertificates(cfg.ClientAuthCert)
 			if err != nil {
+				_ = l.Close()
 				log.Errorln("External controller tls listen error: %s", err)
 				return
 			}
@@ -234,6 +239,7 @@ func startTLS(cfg *Config) {
 		if cfg.EchKey != "" {
 			err = ech.LoadECHKey(cfg.EchKey, tlsConfig)
 			if err != nil {
+				_ = l.Close()
 				log.Errorln("External controller tls serve error: %s", err)
 				return
 			}
@@ -241,20 +247,11 @@ func startTLS(cfg *Config) {
 		server := &http.Server{
 			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
 		}
-		tlsServer = server
-		if err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
-			log.Errorln("External controller tls serve error: %s", err)
-		}
+		serveController("tls", tls.NewListener(l, tlsConfig), server)
 	}
 }
 
 func startUnix(cfg *Config) {
-	// first stop existing server
-	if unixServer != nil {
-		_ = unixServer.Close()
-		unixServer = nil
-	}
-
 	// handle addr
 	if len(cfg.UnixAddr) > 0 {
 		addr := C.Path.Resolve(cfg.UnixAddr)
@@ -289,20 +286,11 @@ func startUnix(cfg *Config) {
 		server := &http.Server{
 			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
 		}
-		unixServer = server
-		if err = server.Serve(l); err != nil {
-			log.Errorln("External controller unix serve error: %s", err)
-		}
+		serveController("unix", l, server)
 	}
 }
 
 func startPipe(cfg *Config) {
-	// first stop existing server
-	if pipeServer != nil {
-		_ = pipeServer.Close()
-		pipeServer = nil
-	}
-
 	// handle addr
 	if len(cfg.PipeAddr) > 0 {
 		if !strings.HasPrefix(cfg.PipeAddr, "\\\\.\\pipe\\") { // windows namedpipe must start with "\\.\pipe\"
@@ -320,10 +308,7 @@ func startPipe(cfg *Config) {
 		server := &http.Server{
 			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
 		}
-		pipeServer = server
-		if err = server.Serve(l); err != nil {
-			log.Errorln("External controller pipe serve error: %s", err)
-		}
+		serveController("pipe", l, server)
 	}
 }
 

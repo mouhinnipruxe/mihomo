@@ -76,7 +76,7 @@ def main():
                 if path.name.startswith(('route_', 'redirect_', 'tun_linux'))
                 for name in re.findall(r'^func (Test\w+)\(', path.read_text(), re.M)})),
             ('dns-rules', ROOT, './listener/sing_tun', ['TestLinuxConfiguredDNSHijack', 'TestLinuxServiceDNSPolicies',
-                                                    'TestLinuxControllerSelectionPersistence',
+                                                    'TestLinuxControllerSelectionPersistence', 'TestLinuxControllerLifecycle',
                                                     'TestLinuxAutoDetectRoutedInterface', 'TestLinuxStartupTermination']),
             ('interface-cache', ROOT, './component/iface', ['TestLinuxInterfaceCacheSnapshot']),
         ]

@@ -69,7 +69,7 @@ type Listener struct {
 
 type ListenerHandler struct {
 	*sing.ListenerHandler
-	DnsAddrPorts          []netip.AddrPort
+	DNSHijack             []tun.DNSHijackRule
 	Inet4Address          []netip.Prefix
 	Inet6Address          []netip.Prefix
 	DisableICMPForwarding bool
@@ -281,31 +281,25 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		options.DNSMode = ""
 	}
 
-	var dnsAdds []netip.AddrPort
-
-	for _, d := range options.DNSHijack {
-		if _, after, ok := strings.Cut(d, "://"); ok {
-			d = after
-		}
-		d = strings.Replace(d, "any", "0.0.0.0", 1)
-		addrPort, err := netip.ParseAddrPort(d)
-		if err != nil {
-			return nil, fmt.Errorf("parse dns-hijack url error: %w", err)
-		}
-
-		dnsAdds = append(dnsAdds, addrPort)
+	configuredDNSHijack, err := parseDNSHijack(options.DNSHijack)
+	if err != nil {
+		return nil, err
 	}
-
+	nodeRoute := runtime.GOOS == "linux" && !options.AutoRedirect
+	var dnsAdds []tun.DNSHijackRule
+	if !nodeRoute {
+		dnsAdds = append(dnsAdds, configuredDNSHijack...)
+	}
 	var dnsServerIp []string
 	for _, a := range options.Inet4Address {
 		addrPort := netip.AddrPortFrom(a.Addr().Next(), 53)
 		dnsServerIp = append(dnsServerIp, a.Addr().Next().String())
-		dnsAdds = append(dnsAdds, addrPort)
+		dnsAdds = append(dnsAdds, tun.DNSHijackRule{Network: "udp", Address: addrPort}, tun.DNSHijackRule{Network: "tcp", Address: addrPort})
 	}
 	for _, a := range options.Inet6Address {
 		addrPort := netip.AddrPortFrom(a.Addr().Next(), 53)
 		dnsServerIp = append(dnsServerIp, a.Addr().Next().String())
-		dnsAdds = append(dnsAdds, addrPort)
+		dnsAdds = append(dnsAdds, tun.DNSHijackRule{Network: "udp", Address: addrPort}, tun.DNSHijackRule{Network: "tcp", Address: addrPort})
 	}
 
 	h, err := sing.NewListenerHandler(sing.ListenerConfig{
@@ -319,7 +313,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 
 	handler := &ListenerHandler{
 		ListenerHandler:       h,
-		DnsAddrPorts:          dnsAdds,
+		DNSHijack:             dnsAdds,
 		Inet4Address:          options.Inet4Address,
 		Inet6Address:          options.Inet6Address,
 		DisableICMPForwarding: options.DisableICMPForwarding,
@@ -392,13 +386,20 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	}
 
 	tunOptions := tun.Options{
-		Name:                                  tunName,
-		MTU:                                   tunMTU,
-		GSO:                                   options.GSO,
-		Inet4Address:                          options.Inet4Address,
-		Inet6Address:                          options.Inet6Address,
-		DNSMode:                               options.DNSMode,
-		AutoRoute:                             options.AutoRoute,
+		Name:               tunName,
+		MTU:                tunMTU,
+		GSO:                options.GSO,
+		Inet4Address:       options.Inet4Address,
+		Inet6Address:       options.Inet6Address,
+		DNSMode:            options.DNSMode,
+		AutoRoute:          options.AutoRoute,
+		AutoRouteLocalOnly: nodeRoute,
+		ServiceDNSChanged: func() {
+			if l.autoRedirect != nil {
+				l.autoRedirect.UpdateServiceDNS()
+			}
+		},
+		DNSHijack:                             configuredDNSHijack,
 		IPRoute2TableIndex:                    tableIndex,
 		IPRoute2RuleIndex:                     ruleIndex,
 		IPRoute2AutoRedirectFallbackRuleIndex: autoRedirectFallbackRuleIndex,
@@ -424,6 +425,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		ExcludeMACAddress:                     excludeMACAddress,
 		FileDescriptor:                        options.FileDescriptor,
 		InterfaceMonitor:                      defaultInterfaceMonitor,
+		Logger:                                log.SingLogger,
 		EXP_RecvMsgX:                          options.RecvMsgX,
 		EXP_SendMsgX:                          options.SendMsgX,
 		EXP_ProcessorsPerChannel:              options.ProcessorsPerChannel,
@@ -438,7 +440,25 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		}
 		disableNFTables, dErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
 		l.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
-			TunOptions:             &tunOptions,
+			TunOptions: &tunOptions,
+			ServiceDNSAddresses: func() []netip.Addr {
+				if provider, ok := l.tunIf.(interface{ ServiceDNSAddresses() []netip.Addr }); ok {
+					return provider.ServiceDNSAddresses()
+				}
+				return nil
+			},
+			ServiceDNSDestinations: func() []netip.Addr {
+				if provider, ok := l.tunIf.(interface{ ServiceDNSDestinations() []netip.Addr }); ok {
+					return provider.ServiceDNSDestinations()
+				}
+				return nil
+			},
+			ServiceDNSBackends: func() []tun.DNSHijackRule {
+				if provider, ok := l.tunIf.(interface{ ServiceDNSBackends() []tun.DNSHijackRule }); ok {
+					return provider.ServiceDNSBackends()
+				}
+				return nil
+			},
 			Context:                ctx,
 			Handler:                handler.TypeMutation(C.REDIR),
 			Logger:                 log.SingLogger,
@@ -489,6 +509,13 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		err = E.Cause(err, "configure tun interface")
 		return
 	}
+	l.tunIf = tunIf
+	if !options.AutoRedirect {
+		if err = tun.CleanupAutoRedirect("mihomo"); err != nil {
+			err = E.Cause(err, "clean up stale auto redirect")
+			return
+		}
+	}
 
 	l.dnsServerIp = dnsServerIp
 	// after tun.New sing-tun has set DNS to TUN interface
@@ -508,8 +535,6 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		TCPCongestionControl:   options.CongestionController,
 		EnforceBindInterface:   EnforceBindInterface,
 	}
-	l.tunIf = tunIf
-
 	tunStack, err := tun.NewStack(strings.ToLower(options.Stack.String()), stackOptions)
 	if err != nil {
 		return
@@ -628,6 +653,14 @@ func (d *cDialerInterfaceFinder) DefaultInterfaceName(destination netip.Addr) st
 }
 
 func (d *cDialerInterfaceFinder) FindInterfaceName(destination netip.Addr) string {
+	return d.FindInterfaceNameWithRoutingMark(destination, int(dialer.DefaultRoutingMark.Load()))
+}
+
+func (d *cDialerInterfaceFinder) FindInterfaceNameWithRoutingMark(destination netip.Addr, routingMark int) string {
+	if name := routeInterfaceName(destination, routingMark); name != "" && name != d.tunName {
+		log.Debugln("[TUN] Auto detect interface for %s --> %s", destination, name)
+		return name
+	}
 	for _, dest := range []netip.Addr{destination, netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
 		autoDetectInterfaceName := d.DefaultInterfaceName(dest)
 		if autoDetectInterfaceName == d.tunName {

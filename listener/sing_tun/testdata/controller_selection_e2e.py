@@ -84,6 +84,7 @@ def check(binary):
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
         config = {'external-controller-unix': str(sock), 'mixed-port': port, 'mode': 'rule',
+                  'tun': {'enable': False, 'auto-route': True, 'stack': 'mixed', 'mtu': 1500},
                   'proxies': nodes, 'profile': {'store-selected': True},
                   'proxy-groups': [{'name': 'Choice', 'type': 'fallback', 'proxies': ['slow', 'fast'],
                                     'url': probe_url, 'expected-status': '204', 'interval': 600, 'lazy': False}],
@@ -112,6 +113,22 @@ def check(binary):
                     p.name: p.read_text()[-2000:] for p in root.glob('mihomo-*.log')}
                 time.sleep(.04)
 
+        def first_config(process):
+            deadline = time.monotonic() + 12
+            while True:
+                status, group = controller(sock, '/group/Choice')
+                if status:
+                    break
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(.002)
+            # Retry only while the socket is unavailable. The first HTTP reply must be usable.
+            assert status == 200 and group['name'] == 'Choice', (status, group)
+            status, current = controller(sock, '/configs')
+            assert status == 200 and current['mixed-port'] == port, (status, current)
+            tun = current['tun']
+            assert not tun['enable'] and tun['auto-route'] and tun['mtu'] == 1500, tun
+            return group
+
         def health_ready():
             observed = {}
             for name in ['slow', 'fast']:
@@ -134,6 +151,7 @@ def check(binary):
             return hashlib.sha256(result.stdout).hexdigest()
 
         process = start(1)
+        first_config(process)
         wait_for(process, health_ready)
         slow.probe_state = 'pending'
         replies = []
@@ -157,8 +175,7 @@ def check(binary):
         assert process.wait(timeout=6) == 0
 
         process = start(2)
-        wait_for(process, lambda: controller(sock, '/proxies/Choice')[0] == 200)
-        _, restored = controller(sock, '/proxies/Choice')
+        restored = first_config(process)
         assert restored['fixed'] == restored['now'] == 'fast', restored
         restored_digest = download('after-restart')
         print(json.dumps({'latestChoice': final['fixed'], 'restoredChoice': restored['fixed'],

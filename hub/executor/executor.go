@@ -88,10 +88,22 @@ func ApplyConfig(cfg *config.Config, force bool) {
 }
 
 func ApplyConfigWithContext(ctx context.Context, cfg *config.Config, force bool) error {
+	return applyConfig(ctx, cfg, force, nil, nil)
+}
+
+// ApplyConfigWithController serializes controller replacement with runtime changes.
+func ApplyConfigWithController(ctx context.Context, cfg *config.Config, stop func(), start func(*config.Config)) error {
+	return applyConfig(ctx, cfg, true, stop, start)
+}
+
+func applyConfig(ctx context.Context, cfg *config.Config, force bool, stop func(), start func(*config.Config)) error {
 	mux.Lock()
 	defer mux.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if stop != nil {
+		stop()
 	}
 	log.SetLevel(cfg.General.LogLevel)
 
@@ -138,6 +150,14 @@ func ApplyConfigWithContext(ctx context.Context, cfg *config.Config, force bool)
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if start != nil {
+		start(cfg)
+	}
+	// The controller is ready even when the UI still needs to be downloaded.
+	updater.DefaultUiUpdater.AutoDownloadUI()
 	return ctx.Err()
 }
 
@@ -438,7 +458,6 @@ func updateUpdater(cfg *config.Config) {
 
 	controller := cfg.Controller
 	updater.DefaultUiUpdater = updater.NewUiUpdater(controller.ExternalUI, controller.ExternalUIURL, controller.ExternalUIName)
-	updater.DefaultUiUpdater.AutoDownloadUI()
 }
 
 //go:linkname temporaryUpdateGeneral github.com/metacubex/mihomo/config.temporaryUpdateGeneral

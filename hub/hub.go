@@ -59,11 +59,7 @@ func ApplyConfig(cfg *config.Config) {
 }
 
 func applyConfigWithContext(ctx context.Context, cfg *config.Config) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	applyRoute(cfg)
-	return executor.ApplyConfigWithContext(ctx, cfg, true)
+	return executor.ApplyConfigWithController(ctx, cfg, route.CloseServer, applyRoute)
 }
 
 func applyRoute(cfg *config.Config) {

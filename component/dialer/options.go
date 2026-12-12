@@ -20,6 +20,19 @@ type InterfaceFinder interface {
 	FindInterfaceName(destination netip.Addr) string
 }
 
+func findInterfaceName(destination netip.Addr, routingMark int) string {
+	finder := DefaultInterfaceFinder.Load()
+	if finder == nil {
+		return ""
+	}
+	if marked, ok := finder.(interface {
+		FindInterfaceNameWithRoutingMark(netip.Addr, int) string
+	}); ok {
+		return marked.FindInterfaceNameWithRoutingMark(destination, routingMark)
+	}
+	return finder.FindInterfaceName(destination)
+}
+
 type NetDialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }

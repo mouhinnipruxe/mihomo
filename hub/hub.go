@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"context"
+
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
@@ -53,8 +55,15 @@ func WithSecret(secret string) Option {
 
 // ApplyConfig dispatch configure to all parts include ExternalController
 func ApplyConfig(cfg *config.Config) {
+	_ = applyConfigWithContext(context.Background(), cfg)
+}
+
+func applyConfigWithContext(ctx context.Context, cfg *config.Config) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	applyRoute(cfg)
-	executor.ApplyConfig(cfg, true)
+	return executor.ApplyConfigWithContext(ctx, cfg, true)
 }
 
 func applyRoute(cfg *config.Config) {
@@ -84,6 +93,13 @@ func applyRoute(cfg *config.Config) {
 
 // Parse call at the beginning of mihomo
 func Parse(configBytes []byte, options ...Option) error {
+	return ParseWithContext(context.Background(), configBytes, options...)
+}
+
+func ParseWithContext(ctx context.Context, configBytes []byte, options ...Option) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var cfg *config.Config
 	var err error
 
@@ -101,6 +117,5 @@ func Parse(configBytes []byte, options ...Option) error {
 		option(cfg)
 	}
 
-	ApplyConfig(cfg)
-	return nil
+	return applyConfigWithContext(ctx, cfg)
 }

@@ -190,6 +190,21 @@ func main() {
 		return
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	runPostDown := false
+	defer func() {
+		executor.Shutdown()
+		if runPostDown {
+			if _, err := cmd.ExecShell(postDown); err != nil {
+				log.Errorln("post-down script error: %s", err.Error())
+			}
+		}
+	}()
+	hupSign := make(chan os.Signal, 1)
+	signal.Notify(hupSign, syscall.SIGHUP)
+	defer signal.Stop(hupSign)
+
 	var options []hub.Option
 	if externalUI != "" {
 		options = append(options, hub.WithExternalUI(externalUI))
@@ -213,39 +228,36 @@ func main() {
 		options = append(options, hub.WithSecret(secret))
 	}
 
-	if err := hub.Parse(configBytes, options...); err != nil {
+	if err := hub.ParseWithContext(ctx, configBytes, options...); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		log.Fatalln("Parse config error: %s", err.Error())
+	}
+	if ctx.Err() != nil {
+		return
 	}
 
 	if updater.GeoAutoUpdate() {
 		updater.RegisterGeoUpdater()
 	}
 
-	if postDown != "" {
-		defer func() {
-			if _, err := cmd.ExecShell(postDown); err != nil {
-				log.Errorln("post-down script error: %s", err.Error())
-			}
-		}()
-	}
+	runPostDown = postDown != ""
 	if postUp != "" {
 		if _, err := cmd.ExecShell(postUp); err != nil {
 			log.Fatalln("post-up script error: %s", err.Error())
 		}
 	}
 
-	defer executor.Shutdown()
-
-	termSign := make(chan os.Signal, 1)
-	hupSign := make(chan os.Signal, 1)
-	signal.Notify(termSign, syscall.SIGINT, syscall.SIGTERM)
-	signal.Notify(hupSign, syscall.SIGHUP)
 	for {
 		select {
-		case <-termSign:
+		case <-ctx.Done():
 			return
 		case <-hupSign:
-			if err := hub.Parse(configBytes, options...); err != nil {
+			if err := hub.ParseWithContext(ctx, configBytes, options...); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				log.Errorln("Parse config error: %s", err.Error())
 			}
 		}

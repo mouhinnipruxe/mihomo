@@ -1,7 +1,9 @@
 package executor
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -82,8 +84,15 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 
 // ApplyConfig dispatch configure to all parts without ExternalController
 func ApplyConfig(cfg *config.Config, force bool) {
+	_ = ApplyConfigWithContext(context.Background(), cfg, force)
+}
+
+func ApplyConfigWithContext(ctx context.Context, cfg *config.Config, force bool) error {
 	mux.Lock()
 	defer mux.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -112,14 +121,24 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	tunnel.OnInnerLoading()
 
 	initInnerTcp()
-	loadProvider(cfg.Providers)
+	if err := loadProvider(ctx, cfg.Providers); err != nil {
+		return err
+	}
 	updateProfile(cfg)
-	loadProvider(cfg.RuleProviders)
+	if err := loadProvider(ctx, cfg.RuleProviders); err != nil {
+		for _, pv := range cfg.Providers {
+			if closer, ok := pv.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+		return err
+	}
 	runtime.GC()
 	tunnel.OnRunning()
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+	return ctx.Err()
 }
 
 func initInnerTcp() {
@@ -316,8 +335,28 @@ func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map
 	tunnel.UpdateRules(rules, subRules, ruleProviders)
 }
 
-func loadProvider[T P.Provider](providers map[string]T) {
+func loadProvider[T P.Provider](ctx context.Context, providers map[string]T) error {
+	done := make(chan struct{})
+	cancellationDone := make(chan struct{})
+	go func() {
+		defer close(cancellationDone)
+		select {
+		case <-ctx.Done():
+			// HTTP fetchers can be canceled while Initial is waiting for their response.
+			for _, pv := range providers {
+				if pv.VehicleType() == P.HTTP {
+					if closer, ok := any(pv).(io.Closer); ok {
+						_ = closer.Close()
+					}
+				}
+			}
+		case <-done:
+		}
+	}()
 	load := func(pv T) {
+		if ctx.Err() != nil {
+			return
+		}
 		name := pv.Name()
 		if pv.VehicleType() == P.Compatible {
 			log.Infoln("Start initial compatible provider %s", name)
@@ -326,6 +365,9 @@ func loadProvider[T P.Provider](providers map[string]T) {
 		}
 
 		if err := pv.Initial(); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			switch pv.Type() {
 			case P.Proxy:
 				{
@@ -341,16 +383,33 @@ func loadProvider[T P.Provider](providers map[string]T) {
 
 	wg := sync.WaitGroup{}
 	ch := make(chan struct{}, concurrentCount)
+providersLoop:
 	for _, pv := range providers {
 		pv := pv
+		select {
+		case ch <- struct{}{}:
+		case <-ctx.Done():
+			break providersLoop
+		}
 		wg.Add(1)
-		ch <- struct{}{}
 		go func() {
 			defer func() { <-ch; wg.Done() }()
 			load(pv)
 		}()
 	}
 	wg.Wait()
+	close(done)
+	<-cancellationDone
+	if err := ctx.Err(); err != nil {
+		// Wait for Initial before closing file watchers and newly started health checks.
+		for _, pv := range providers {
+			if closer, ok := any(pv).(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func updateSniffer(snifferConfig *sniffer.Config) {

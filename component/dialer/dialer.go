@@ -103,13 +103,14 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark when DefaultSocketHook not null (in CMFA)
 		socketHookToListenConfig(lc)
 	} else {
+		if opt.routingMark == 0 {
+			opt.routingMark = int(DefaultRoutingMark.Load())
+		}
 		if opt.interfaceName == "" {
 			opt.interfaceName = DefaultInterface.Load()
 		}
 		if opt.interfaceName == "" {
-			if finder := DefaultInterfaceFinder.Load(); finder != nil {
-				opt.interfaceName = finder.FindInterfaceName(rAddrPort.Addr().Unmap())
-			}
+			opt.interfaceName = findInterfaceName(rAddrPort.Addr().Unmap(), opt.routingMark)
 		}
 		if rAddrPort.Addr().Unmap().IsLoopback() || listenAddressIsLoopback(address) {
 			// avoid "The requested address is not valid in its context."
@@ -125,9 +126,6 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
 				return nil, "", err
 			}
 			address = addr
-		}
-		if opt.routingMark == 0 {
-			opt.routingMark = int(DefaultRoutingMark.Load())
 		}
 		if opt.routingMark != 0 {
 			bindMarkToListenConfig(opt.routingMark, lc, network, address)
@@ -160,13 +158,14 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark and tfo when DefaultSocketHook not null (in CMFA)
 		socketHookToToDialer(dialer)
 	} else {
+		if opt.routingMark == 0 {
+			opt.routingMark = int(DefaultRoutingMark.Load())
+		}
 		if opt.interfaceName == "" {
 			opt.interfaceName = DefaultInterface.Load()
 		}
 		if opt.interfaceName == "" {
-			if finder := DefaultInterfaceFinder.Load(); finder != nil {
-				opt.interfaceName = finder.FindInterfaceName(destination)
-			}
+			opt.interfaceName = findInterfaceName(destination, opt.routingMark)
 		}
 		if opt.interfaceName != "" {
 			bind := bindIfaceToDialer
@@ -176,9 +175,6 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 			if err := bind(opt.interfaceName, dialer, network, destination); err != nil {
 				return nil, err
 			}
-		}
-		if opt.routingMark == 0 {
-			opt.routingMark = int(DefaultRoutingMark.Load())
 		}
 		if opt.routingMark != 0 {
 			bindMarkToDialer(opt.routingMark, dialer, network, destination)
@@ -197,18 +193,16 @@ func ICMPControl(destination netip.Addr) func(network, address string, conn sysc
 			return DefaultSocketHook(network, address, conn)
 		}
 		dialer := &net.Dialer{}
+		routingMark := int(DefaultRoutingMark.Load())
 		interfaceName := DefaultInterface.Load()
 		if interfaceName == "" {
-			if finder := DefaultInterfaceFinder.Load(); finder != nil {
-				interfaceName = finder.FindInterfaceName(destination)
-			}
+			interfaceName = findInterfaceName(destination, routingMark)
 		}
 		if interfaceName != "" {
 			if err := bindIfaceToDialer(interfaceName, dialer, network, destination); err != nil {
 				return err
 			}
 		}
-		routingMark := int(DefaultRoutingMark.Load())
 		if routingMark != 0 {
 			bindMarkToDialer(routingMark, dialer, network, destination)
 		}
